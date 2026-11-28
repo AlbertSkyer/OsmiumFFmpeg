@@ -25,6 +25,14 @@ STAGE_DIR="$WORK_DIR/stage"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist/$ARCHIVE_BASENAME}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
+# Native Win32 tools (gcc, ld, cmake, meson, pkgconf) need Windows-style forward-slash
+# paths when embedded inside flags like -I... / -L... or generated .pc files.
+if command -v cygpath >/dev/null 2>&1; then
+    PREFIX_WIN="$(cygpath -m "$PREFIX")"
+else
+    PREFIX_WIN="$PREFIX"
+fi
+
 # Ensure MSYS2 UCRT64/MINGW64 GNU toolchain is used consistently (never MSVC cl.exe).
 export CC=gcc
 export CXX=g++
@@ -120,7 +128,8 @@ echo ">>> [2/7] Installing AMD AMF headers ($AMF_REF)"
 if [ ! -d "$SRC_DIR/amf/.git" ]; then
     rm -rf "$SRC_DIR/amf"
     git clone --depth 1 --filter=blob:none --sparse --branch "$AMF_REF" "$AMF_REPO" "$SRC_DIR/amf"
-    git -C "$SRC_DIR/amf" sparse-checkout set amf/public/include LICENSE.txt
+    # Cone mode automatically keeps root-level files (including LICENSE.txt).
+    git -C "$SRC_DIR/amf" sparse-checkout set amf/public/include
 else
     git -C "$SRC_DIR/amf" fetch --depth 1 origin "refs/tags/$AMF_REF:refs/tags/$AMF_REF" || true
     git -C "$SRC_DIR/amf" checkout --force "$AMF_REF"
@@ -139,7 +148,7 @@ cmake -S "$SRC_DIR/libvpl" -B "$WORK_DIR/build-libvpl" -G Ninja \
     -DCMAKE_C_COMPILER=gcc \
     -DCMAKE_CXX_COMPILER=g++ \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" \
     -DCMAKE_INSTALL_BINDIR=bin \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_DISPATCHER=ON \
@@ -159,7 +168,7 @@ echo ""
 echo ">>> [4/7] Building static OpenH264 ($OPENH264_REF)"
 clone_repo "$OPENH264_REPO" "$OPENH264_REF" "$SRC_DIR/openh264"
 meson setup "$WORK_DIR/build-openh264" "$SRC_DIR/openh264" \
-    --prefix="$PREFIX" \
+    --prefix="$PREFIX_WIN" \
     --libdir=lib \
     --buildtype=release \
     --default-library=static \
@@ -176,7 +185,7 @@ cmake -S "$SRC_DIR/svt-av1" -B "$WORK_DIR/build-svtav1" -G Ninja \
     -DCMAKE_C_COMPILER=gcc \
     -DCMAKE_CXX_COMPILER=g++ \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" \
     -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_TESTING=OFF \
@@ -190,7 +199,7 @@ echo ""
 echo ">>> [6/7] Building static dav1d ($DAV1D_REF)"
 clone_repo "$DAV1D_REPO" "$DAV1D_REF" "$SRC_DIR/dav1d"
 meson setup "$WORK_DIR/build-dav1d" "$SRC_DIR/dav1d" \
-    --prefix="$PREFIX" \
+    --prefix="$PREFIX_WIN" \
     --libdir=lib \
     --buildtype=release \
     --default-library=static \
@@ -220,9 +229,9 @@ FFMPEG_CONFIGURE_ARGS=(
     --ranlib=ranlib
     --nm=nm
     --extra-version="osmium-${OSMIUM_FFMPEG_RELEASE}"
-    --extra-cflags="-I$PREFIX/include -O2 -pipe"
-    --extra-cxxflags="-I$PREFIX/include -O2 -pipe"
-    --extra-ldflags="-L$PREFIX/lib -static-libgcc -static-libstdc++"
+    --extra-cflags="-I$PREFIX_WIN/include -O2 -pipe"
+    --extra-cxxflags="-I$PREFIX_WIN/include -O2 -pipe"
+    --extra-ldflags="-L$PREFIX_WIN/lib -static-libgcc -static-libstdc++"
     --extra-libs="-Wl,-Bstatic -lstdc++ -lwinpthread -lgcc -lgcc_eh -Wl,-Bdynamic"
 
     --enable-shared
@@ -248,6 +257,7 @@ FFMPEG_CONFIGURE_ARGS=(
     --enable-dxva2
     --enable-mediafoundation
     --enable-ffnvcodec
+    --enable-cuda
     --enable-nvenc
     --enable-amf
     --enable-libvpl
