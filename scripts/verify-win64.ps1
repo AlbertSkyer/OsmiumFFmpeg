@@ -133,16 +133,28 @@ try {
     $psi.EnvironmentVariables["PATH"] = "$env:SystemRoot\System32;$env:SystemRoot"
 
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $stdout = $proc.StandardOutput.ReadToEnd()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $proc.WaitForExit()
+    try {
+        $stderrTask = $proc.StandardError.ReadToEndAsync()
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $stderrTask.GetAwaiter().GetResult()
+        $proc.WaitForExit()
+        $exitCode = $proc.ExitCode
+    }
+    finally {
+        $proc.Dispose()
+    }
 
     if ($stdout) { Write-Host $stdout.TrimEnd() }
-    if ($stderr) { Write-Error $stderr.TrimEnd() -ErrorAction Continue }
+    if ($stderr) {
+        if ($exitCode -ne 0) {
+            Write-Error $stderr.TrimEnd() -ErrorAction Continue
+        } else {
+            Write-Host $stderr.TrimEnd()
+        }
+    }
 
-    if ($proc.ExitCode -ne 0) {
-        throw "smoke_test.exe exited with code $($proc.ExitCode)"
+    if ($exitCode -ne 0) {
+        throw "smoke_test.exe exited with code $exitCode"
     }
 }
 finally {

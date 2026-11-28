@@ -27,7 +27,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: osmium-ffmpeg-${{ github.ref }}
@@ -37,6 +37,17 @@ jobs:
   build-win64:
     name: Build & Verify Win64 LGPL Shared
     runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      archive_basename: ${{ steps.meta.outputs.archive_basename }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+      notes_artifact_name: ${{ steps.meta.outputs.notes_artifact_name }}
+      zip_name: ${{ steps.pack.outputs.zip_name }}
+      sha_name: ${{ steps.pack.outputs.sha_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -44,6 +55,12 @@ jobs:
       - name: Resolve release metadata
         id: meta
         shell: pwsh
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_FFMPEG_REF: ${{ inputs.ffmpeg_ref }}
+          INPUT_NV_CODEC_HEADERS_REF: ${{ inputs.nv_codec_headers_ref }}
         run: |
           $vars = @{}
           foreach ($line in Get-Content "versions.env") {
@@ -57,23 +74,42 @@ jobs:
               }
           }
 
-          $tag = if ("${{ inputs.release_tag }}" -ne "") { "${{ inputs.release_tag }}" } else { $vars["OSMIUM_FFMPEG_RELEASE"] }
-          $ffmpegRef = if ("${{ inputs.ffmpeg_ref }}" -ne "") { "${{ inputs.ffmpeg_ref }}" } else { $vars["FFMPEG_REF"] }
-          $nvRef = if ("${{ inputs.nv_codec_headers_ref }}" -ne "") { "${{ inputs.nv_codec_headers_ref }}" } else { $vars["NV_CODEC_HEADERS_REF"] }
+          $tag = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_RELEASE_TAG)) { $env:INPUT_RELEASE_TAG.Trim() } else { $vars["OSMIUM_FFMPEG_RELEASE"] }
+          $ffmpegRef = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_FFMPEG_REF)) { $env:INPUT_FFMPEG_REF.Trim() } else { $vars["FFMPEG_REF"] }
+          $nvRef = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NV_CODEC_HEADERS_REF)) { $env:INPUT_NV_CODEC_HEADERS_REF.Trim() } else { $vars["NV_CODEC_HEADERS_REF"] }
           $archiveBase = $vars["ARCHIVE_BASENAME"]
-          $shouldPublish = ("${{ inputs.publish_release }}" -eq "true")
+          $shouldPublish = ($env:INPUT_PUBLISH_RELEASE -eq "true")
+          $isPre = ($env:INPUT_PRERELEASE -eq "true")
+
+          foreach ($pair in @(
+              @{ Name = "release_tag"; Value = $tag },
+              @{ Name = "archive_basename"; Value = $archiveBase },
+              @{ Name = "ffmpeg_ref"; Value = $ffmpegRef },
+              @{ Name = "nv_codec_headers_ref"; Value = $nvRef }
+          )) {
+              if ([string]::IsNullOrWhiteSpace($pair.Value)) {
+                  throw "Required build metadata '$($pair.Name)' resolved to empty. Check versions.env or workflow inputs."
+              }
+          }
+
+          $artifactName = "$archiveBase-$tag"
+          $notesArtifactName = "release-notes-$tag"
 
           "release_tag=$tag" >> $env:GITHUB_OUTPUT
           "archive_basename=$archiveBase" >> $env:GITHUB_OUTPUT
           "ffmpeg_ref=$ffmpegRef" >> $env:GITHUB_OUTPUT
           "nv_codec_headers_ref=$nvRef" >> $env:GITHUB_OUTPUT
           "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "artifact_name=$artifactName" >> $env:GITHUB_OUTPUT
+          "notes_artifact_name=$notesArtifactName" >> $env:GITHUB_OUTPUT
 
           Write-Host "Release tag      : $tag"
           Write-Host "Archive basename : $archiveBase"
           Write-Host "FFmpeg ref       : $ffmpegRef"
           Write-Host "nv-codec-headers : $nvRef"
           Write-Host "Publish release  : $shouldPublish"
+          Write-Host "Prerelease       : $isPre"
 
       - name: Setup MSYS2 (UCRT64)
         uses: msys2/setup-msys2@v2
@@ -108,15 +144,21 @@ jobs:
 
       - name: Regenerate MSVC .lib files and run Windows smoke test
         shell: pwsh
+        env:
+          ARCHIVE_BASENAME: ${{ steps.meta.outputs.archive_basename }}
         run: |
-          $pkgDir = Join-Path "dist" "${{ steps.meta.outputs.archive_basename }}"
+          $pkgDir = Join-Path "dist" $env:ARCHIVE_BASENAME
           & scripts/verify-win64.ps1 -PackageDir $pkgDir
 
       - name: Create release ZIP archive and SHA-256 checksum
         id: pack
         shell: pwsh
+        env:
+          ARCHIVE_BASENAME: ${{ steps.meta.outputs.archive_basename }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          NV_CODEC_HEADERS_REF: ${{ steps.meta.outputs.nv_codec_headers_ref }}
         run: |
-          $baseName = "${{ steps.meta.outputs.archive_basename }}"
+          $baseName = $env:ARCHIVE_BASENAME
           $pkgDir = Join-Path "dist" $baseName
           $zipName = "$baseName.zip"
           $zipPath = Join-Path "dist" $zipName
@@ -137,8 +179,8 @@ jobs:
 
           $notesPath = Join-Path "dist" "RELEASE_NOTES.md"
           $buildInfo = Get-Content (Join-Path $pkgDir "BUILD_INFO.txt") -Raw
-          $releaseTag = "${{ steps.meta.outputs.release_tag }}"
-          $nvRef = "${{ steps.meta.outputs.nv_codec_headers_ref }}"
+          $releaseTag = $env:RELEASE_TAG
+          $nvRef = $env:NV_CODEC_HEADERS_REF
           $notesTemplate = @'
           ## OsmiumFFmpeg `__TAG__` (Windows x64 LGPL-2.1 Shared)
 
@@ -180,66 +222,109 @@ jobs:
           "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
           "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
           "notes_path=$notesPath" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "sha_name=$shaName" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.meta.outputs.archive_basename }}-${{ steps.meta.outputs.release_tag }}
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: |
             ${{ steps.pack.outputs.zip_path }}
             ${{ steps.pack.outputs.sha_path }}
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish GitHub Release
+      - name: Upload release notes artifact
         if: steps.meta.outputs.should_publish == 'true'
-        shell: pwsh
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.notes_artifact_name }}
+          path: ${{ steps.pack.outputs.notes_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-win64
+    if: needs.build-win64.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archive
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-win64.outputs.artifact_name }}
+          path: release-assets
+
+      - name: Download release notes
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-win64.outputs.notes_artifact_name }}
+          path: release-notes
+
+      - name: Publish GitHub Release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build-win64.outputs.release_tag }}
+          ZIP_NAME: ${{ needs.build-win64.outputs.zip_name }}
+          SHA_NAME: ${{ needs.build-win64.outputs.sha_name }}
+          IS_PRERELEASE: ${{ needs.build-win64.outputs.prerelease }}
         run: |
-          $tag = "${{ steps.meta.outputs.release_tag }}"
-          $zipPath = "${{ steps.pack.outputs.zip_path }}"
-          $shaPath = "${{ steps.pack.outputs.sha_path }}"
-          $notesPath = "${{ steps.pack.outputs.notes_path }}"
-          $isPre = ("${{ inputs.prerelease }}" -eq "true")
+          set -euo pipefail
 
-          $prevEap = $ErrorActionPreference
-          $hasNativePref = Test-Path Variable:\PSNativeCommandUseErrorActionPreference
-          $prevNativePref = if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference } else { $null }
-          $ErrorActionPreference = "Continue"
-          if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
-          try {
-              & gh release view $tag 2>&1 | Out-Null
-              $exists = ($LASTEXITCODE -eq 0)
-          }
-          finally {
-              $ErrorActionPreference = $prevEap
-              if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNativePref }
-          }
+          zip_path="release-assets/${ZIP_NAME}"
+          sha_path="release-assets/${SHA_NAME}"
+          notes_path="release-notes/RELEASE_NOTES.md"
 
-          if ($exists) {
-              Write-Host "Updating existing release $tag"
-              & gh release upload $tag $zipPath $shaPath --clobber
-              if ($LASTEXITCODE -ne 0) {
-                  throw "Failed to upload assets to GitHub Release $tag"
-              }
-              & gh release edit $tag --title "OsmiumFFmpeg $tag" --notes-file $notesPath
-              if ($LASTEXITCODE -ne 0) {
-                  throw "Failed to update notes for GitHub Release $tag"
-              }
-          } else {
-              Write-Host "Creating new release $tag"
-              $argsList = @(
-                  "release", "create", $tag,
-                  $zipPath, $shaPath,
-                  "--target", "${{ github.sha }}",
-                  "--title", "OsmiumFFmpeg $tag",
-                  "--notes-file", $notesPath
-              )
-              if ($isPre) { $argsList += "--prerelease" }
-              & gh @argsList
-              if ($LASTEXITCODE -ne 0) {
-                  throw "Failed to create GitHub Release $tag"
-              }
-          }
+          for f in "$zip_path" "$sha_path" "$notes_path"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing expected release input file: $f"
+              exit 1
+            fi
+          done
+
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            prerelease_flag="--prerelease=true"
+          else
+            prerelease_flag="--prerelease=false"
+          fi
+
+          view_out=""
+          if view_out=$(gh release view "${RELEASE_TAG}" 2>&1); then
+            release_exists=true
+          elif grep -qi "release not found" <<< "$view_out"; then
+            release_exists=false
+          else
+            echo "::error::Failed to query GitHub Release ${RELEASE_TAG}: ${view_out}"
+            exit 1
+          fi
+
+          if [ "${release_exists}" = "true" ]; then
+            echo "Updating existing release ${RELEASE_TAG}"
+            gh release upload "${RELEASE_TAG}" "${zip_path}" "${sha_path}" --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "OsmiumFFmpeg ${RELEASE_TAG}" \
+              --notes-file "${notes_path}" \
+              --draft=false \
+              "${prerelease_flag}"
+          else
+            echo "Creating new release ${RELEASE_TAG}"
+            create_args=(
+              release create "${RELEASE_TAG}"
+              "${zip_path}" "${sha_path}"
+              --title "OsmiumFFmpeg ${RELEASE_TAG}"
+              --notes-file "${notes_path}"
+            )
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              create_args+=(--prerelease)
+            fi
+            # Omit --target so GitHub targets the default branch HEAD; passing
+            # --target <old-sha> fails with HTTP 403 via GITHUB_TOKEN whenever
+            # .github/workflows/ changed on the default branch during the build.
+            gh "${create_args[@]}"
+          fi
