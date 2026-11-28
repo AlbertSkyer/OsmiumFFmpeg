@@ -1,12 +1,6 @@
 name: Build FFmpeg (Win64 LGPL)
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'n*'
   workflow_dispatch:
     inputs:
       release_tag:
@@ -63,24 +57,11 @@ jobs:
               }
           }
 
-          $tag = $vars["OSMIUM_FFMPEG_RELEASE"]
-          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
-              $tag = "${{ github.ref_name }}"
-          }
-          if ("${{ inputs.release_tag }}" -ne "") {
-              $tag = "${{ inputs.release_tag }}"
-          }
-
+          $tag = if ("${{ inputs.release_tag }}" -ne "") { "${{ inputs.release_tag }}" } else { $vars["OSMIUM_FFMPEG_RELEASE"] }
           $ffmpegRef = if ("${{ inputs.ffmpeg_ref }}" -ne "") { "${{ inputs.ffmpeg_ref }}" } else { $vars["FFMPEG_REF"] }
           $nvRef = if ("${{ inputs.nv_codec_headers_ref }}" -ne "") { "${{ inputs.nv_codec_headers_ref }}" } else { $vars["NV_CODEC_HEADERS_REF"] }
           $archiveBase = $vars["ARCHIVE_BASENAME"]
-
-          $shouldPublish = $false
-          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
-              $shouldPublish = $true
-          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.publish_release }}" -eq "true") {
-              $shouldPublish = $true
-          }
+          $shouldPublish = ("${{ inputs.publish_release }}" -eq "true")
 
           "release_tag=$tag" >> $env:GITHUB_OUTPUT
           "archive_basename=$archiveBase" >> $env:GITHUB_OUTPUT
@@ -156,11 +137,13 @@ jobs:
 
           $notesPath = Join-Path "dist" "RELEASE_NOTES.md"
           $buildInfo = Get-Content (Join-Path $pkgDir "BUILD_INFO.txt") -Raw
-          @"
-          ## OsmiumFFmpeg `${{ steps.meta.outputs.release_tag }}` (Windows x64 LGPL-2.1 Shared)
+          $releaseTag = "${{ steps.meta.outputs.release_tag }}"
+          $nvRef = "${{ steps.meta.outputs.nv_codec_headers_ref }}"
+          $notesTemplate = @'
+          ## OsmiumFFmpeg `__TAG__` (Windows x64 LGPL-2.1 Shared)
 
           Trimmed FFmpeg 8.1 shared build for [Osmium](https://github.com/OsmiumRemote/Osmium):
-          - **NVENC** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) built with `nv-codec-headers` `${{ steps.meta.outputs.nv_codec_headers_ref }}` (Windows NVIDIA driver **531.61+**)
+          - **NVENC** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) built with `nv-codec-headers` `__NVREF__` (Windows NVIDIA driver **531.61+**)
           - **AMD AMF** (`h264_amf`, `hevc_amf`, `av1_amf`) with on-demand `forced_idr`
           - **Intel QSV** (`h264_qsv`, `hevc_qsv`, `av1_qsv`) via static `libvpl`
           - **Windows Media Foundation** (`h264_mf`, `hevc_mf`, `av1_mf`)
@@ -168,20 +151,29 @@ jobs:
           - **Libraries**: `avcodec-62`, `avutil-60`, `swscale-9`, `swresample-6` (zero external MinGW runtime DLL dependencies; verified with MSVC `/MT /GL /LTCG`)
 
           ### Runtime DLL Sizes
-          $($dllLines -join "`n")
+          __DLL_LINES__
 
           ### Archive Checksum
-          - ``$zipName`` ($zipSizeMb MB)
-          - SHA-256: ``$hash``
+          - `__ZIP_NAME__` (__ZIP_SIZE__ MB)
+          - SHA-256: `__HASH__`
 
           <details>
           <summary>Build details</summary>
 
-          ``````text
-          $($buildInfo.Trim())
-          ``````
+          ```text
+          __BUILD_INFO__
+          ```
           </details>
-          "@ | Set-Content -Path $notesPath -Encoding utf8
+          '@
+          $notes = $notesTemplate.
+              Replace("__TAG__", $releaseTag).
+              Replace("__NVREF__", $nvRef).
+              Replace("__DLL_LINES__", ($dllLines -join "`n")).
+              Replace("__ZIP_NAME__", $zipName).
+              Replace("__ZIP_SIZE__", "$zipSizeMb").
+              Replace("__HASH__", $hash).
+              Replace("__BUILD_INFO__", $buildInfo.Trim())
+          Set-Content -Path $notesPath -Value $notes -Encoding utf8
 
           Get-Content $notesPath >> $env:GITHUB_STEP_SUMMARY
 
@@ -212,28 +204,34 @@ jobs:
           $notesPath = "${{ steps.pack.outputs.notes_path }}"
           $isPre = ("${{ inputs.prerelease }}" -eq "true")
 
-          $exists = $true
-          try {
-              gh release view $tag | Out-Null
-          } catch {
-              $exists = $false
-          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          & gh release view $tag 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
 
           if ($exists) {
               Write-Host "Updating existing release $tag"
-              gh release upload $tag $zipPath $shaPath --clobber
-              gh release edit $tag --title "OsmiumFFmpeg $tag" --notes-file $notesPath
+              & gh release upload $tag $zipPath $shaPath --clobber
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Failed to upload assets to GitHub Release $tag"
+              }
+              & gh release edit $tag --title "OsmiumFFmpeg $tag" --notes-file $notesPath
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Failed to update notes for GitHub Release $tag"
+              }
           } else {
               Write-Host "Creating new release $tag"
               $argsList = @(
                   "release", "create", $tag,
                   $zipPath, $shaPath,
+                  "--target", "${{ github.sha }}",
                   "--title", "OsmiumFFmpeg $tag",
                   "--notes-file", $notesPath
               )
               if ($isPre) { $argsList += "--prerelease" }
               & gh @argsList
-          }
-          if ($LASTEXITCODE -ne 0) {
-              throw "Failed to publish GitHub Release $tag"
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Failed to create GitHub Release $tag"
+              }
           }
