@@ -1,0 +1,239 @@
+name: Build FFmpeg (Win64 LGPL)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'n*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag override (leave empty to use OSMIUM_FFMPEG_RELEASE from versions.env)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release with archive and SHA-256 checksum'
+        type: boolean
+        required: false
+        default: true
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        required: false
+        default: false
+      ffmpeg_ref:
+        description: 'FFmpeg git tag/branch override (leave empty to use versions.env)'
+        required: false
+        default: ''
+      nv_codec_headers_ref:
+        description: 'nv-codec-headers git tag override (leave empty to use versions.env)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: osmium-ffmpeg-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-win64:
+    name: Build & Verify Win64 LGPL Shared
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $vars = @{}
+          foreach ($line in Get-Content "versions.env") {
+              $trim = $line.Trim()
+              if (-not $trim -or $trim.StartsWith("#")) { continue }
+              $idx = $trim.IndexOf("=")
+              if ($idx -gt 0) {
+                  $k = $trim.Substring(0, $idx).Trim()
+                  $v = $trim.Substring($idx + 1).Trim()
+                  $vars[$k] = $v
+              }
+          }
+
+          $tag = $vars["OSMIUM_FFMPEG_RELEASE"]
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+          }
+          if ("${{ inputs.release_tag }}" -ne "") {
+              $tag = "${{ inputs.release_tag }}"
+          }
+
+          $ffmpegRef = if ("${{ inputs.ffmpeg_ref }}" -ne "") { "${{ inputs.ffmpeg_ref }}" } else { $vars["FFMPEG_REF"] }
+          $nvRef = if ("${{ inputs.nv_codec_headers_ref }}" -ne "") { "${{ inputs.nv_codec_headers_ref }}" } else { $vars["NV_CODEC_HEADERS_REF"] }
+          $archiveBase = $vars["ARCHIVE_BASENAME"]
+
+          $shouldPublish = $false
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+              $shouldPublish = $true
+          } elseif ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ inputs.publish_release }}" -eq "true") {
+              $shouldPublish = $true
+          }
+
+          "release_tag=$tag" >> $env:GITHUB_OUTPUT
+          "archive_basename=$archiveBase" >> $env:GITHUB_OUTPUT
+          "ffmpeg_ref=$ffmpegRef" >> $env:GITHUB_OUTPUT
+          "nv_codec_headers_ref=$nvRef" >> $env:GITHUB_OUTPUT
+          "should_publish=$($shouldPublish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Release tag      : $tag"
+          Write-Host "Archive basename : $archiveBase"
+          Write-Host "FFmpeg ref       : $ffmpegRef"
+          Write-Host "nv-codec-headers : $nvRef"
+          Write-Host "Publish release  : $shouldPublish"
+
+      - name: Setup MSYS2 (UCRT64)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            diffutils
+            patch
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Build FFmpeg and static codec dependencies
+        shell: msys2 {0}
+        env:
+          OSMIUM_FFMPEG_RELEASE: ${{ steps.meta.outputs.release_tag }}
+          FFMPEG_REF: ${{ steps.meta.outputs.ffmpeg_ref }}
+          NV_CODEC_HEADERS_REF: ${{ steps.meta.outputs.nv_codec_headers_ref }}
+        run: |
+          bash scripts/build-win64.sh
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Regenerate MSVC .lib files and run Windows smoke test
+        shell: pwsh
+        run: |
+          $pkgDir = Join-Path "dist" "${{ steps.meta.outputs.archive_basename }}"
+          & scripts/verify-win64.ps1 -PackageDir $pkgDir
+
+      - name: Create release ZIP archive and SHA-256 checksum
+        id: pack
+        shell: pwsh
+        run: |
+          $baseName = "${{ steps.meta.outputs.archive_basename }}"
+          $pkgDir = Join-Path "dist" $baseName
+          $zipName = "$baseName.zip"
+          $zipPath = Join-Path "dist" $zipName
+          $shaName = "$zipName.sha256"
+          $shaPath = Join-Path "dist" $shaName
+
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $pkgDir -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path $shaPath -NoNewline -Encoding ascii
+
+          $zipSizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          $dllLines = Get-ChildItem (Join-Path $pkgDir "bin") -Filter "*.dll" | Sort-Object Name | ForEach-Object {
+              $mb = [Math]::Round($_.Length / 1MB, 2)
+              "- ``$($_.Name)``: $mb MB ($($_.Length) bytes)"
+          }
+
+          $notesPath = Join-Path "dist" "RELEASE_NOTES.md"
+          $buildInfo = Get-Content (Join-Path $pkgDir "BUILD_INFO.txt") -Raw
+          @"
+          ## OsmiumFFmpeg `${{ steps.meta.outputs.release_tag }}` (Windows x64 LGPL-2.1 Shared)
+
+          Trimmed FFmpeg 8.1 shared build for [Osmium](https://github.com/OsmiumRemote/Osmium):
+          - **NVENC** (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) built with `nv-codec-headers` `${{ steps.meta.outputs.nv_codec_headers_ref }}` (Windows NVIDIA driver **531.61+**)
+          - **AMD AMF** (`h264_amf`, `hevc_amf`, `av1_amf`) with on-demand `forced_idr`
+          - **Intel QSV** (`h264_qsv`, `hevc_qsv`, `av1_qsv`) via static `libvpl`
+          - **Windows Media Foundation** (`h264_mf`, `hevc_mf`, `av1_mf`)
+          - **Software Codecs**: `libopenh264`, `libsvtav1`, `libdav1d`, plus native `h264`/`hevc`/`av1` + `D3D11VA`/`DXVA2`
+          - **Libraries**: `avcodec-62`, `avutil-60`, `swscale-9`, `swresample-6` (zero external MinGW runtime DLL dependencies; verified with MSVC `/MT /GL /LTCG`)
+
+          ### Runtime DLL Sizes
+          $($dllLines -join "`n")
+
+          ### Archive Checksum
+          - ``$zipName`` ($zipSizeMb MB)
+          - SHA-256: ``$hash``
+
+          <details>
+          <summary>Build details</summary>
+
+          ``````text
+          $($buildInfo.Trim())
+          ``````
+          </details>
+          "@ | Set-Content -Path $notesPath -Encoding utf8
+
+          Get-Content $notesPath >> $env:GITHUB_STEP_SUMMARY
+
+          "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
+          "sha_path=$shaPath" >> $env:GITHUB_OUTPUT
+          "notes_path=$notesPath" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.archive_basename }}-${{ steps.meta.outputs.release_tag }}
+          path: |
+            ${{ steps.pack.outputs.zip_path }}
+            ${{ steps.pack.outputs.sha_path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.release_tag }}"
+          $zipPath = "${{ steps.pack.outputs.zip_path }}"
+          $shaPath = "${{ steps.pack.outputs.sha_path }}"
+          $notesPath = "${{ steps.pack.outputs.notes_path }}"
+          $isPre = ("${{ inputs.prerelease }}" -eq "true")
+
+          $exists = $true
+          try {
+              gh release view $tag | Out-Null
+          } catch {
+              $exists = $false
+          }
+
+          if ($exists) {
+              Write-Host "Updating existing release $tag"
+              gh release upload $tag $zipPath $shaPath --clobber
+              gh release edit $tag --title "OsmiumFFmpeg $tag" --notes-file $notesPath
+          } else {
+              Write-Host "Creating new release $tag"
+              $argsList = @(
+                  "release", "create", $tag,
+                  $zipPath, $shaPath,
+                  "--title", "OsmiumFFmpeg $tag",
+                  "--notes-file", $notesPath
+              )
+              if ($isPre) { $argsList += "--prerelease" }
+              & gh @argsList
+          }
+          if ($LASTEXITCODE -ne 0) {
+              throw "Failed to publish GitHub Release $tag"
+          }
