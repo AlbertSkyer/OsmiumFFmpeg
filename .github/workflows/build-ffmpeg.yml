@@ -205,10 +205,18 @@ jobs:
           $isPre = ("${{ inputs.prerelease }}" -eq "true")
 
           $prevEap = $ErrorActionPreference
+          $hasNativePref = Test-Path Variable:\PSNativeCommandUseErrorActionPreference
+          $prevNativePref = if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference } else { $null }
           $ErrorActionPreference = "Continue"
-          & gh release view $tag 2>&1 | Out-Null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevEap
+          if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $false }
+          try {
+              & gh release view $tag 2>&1 | Out-Null
+              $exists = ($LASTEXITCODE -eq 0)
+          }
+          finally {
+              $ErrorActionPreference = $prevEap
+              if ($hasNativePref) { $PSNativeCommandUseErrorActionPreference = $prevNativePref }
+          }
 
           if ($exists) {
               Write-Host "Updating existing release $tag"
