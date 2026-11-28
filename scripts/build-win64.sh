@@ -77,9 +77,10 @@ rm -rf "$PREFIX" "$STAGE_DIR" "$OUT_DIR" \
        "$WORK_DIR/build-ffmpeg"
 mkdir -p "$SRC_DIR" "$PREFIX/include" "$PREFIX/lib/pkgconfig" "$STAGE_DIR" "$OUT_DIR"
 
-# Force static winpthread resolution: placing static archives in $PREFIX/lib
-# (with no .dll.a) and putting -L$PREFIX/lib first guarantees GNU ld links
-# libwinpthread statically even when GCC appends -lpthread at link end.
+# Force static runtime resolution (libstdc++, libwinpthread): placing static archives
+# in $PREFIX/lib (with no matching .dll.a) and passing -L$PREFIX_WIN/lib first ensures
+# GNU ld resolves -lstdc++, -lpthread, and -lwinpthread statically even when pkg-config
+# files (vpl.pc, openh264.pc) or GCC driver specs append them in dynamic mode.
 WINPTHREAD_A="$(gcc -print-file-name=libwinpthread.a)"
 if [ -f "$WINPTHREAD_A" ]; then
     cp -f "$WINPTHREAD_A" "$PREFIX/lib/libwinpthread.a"
@@ -87,6 +88,14 @@ if [ -f "$WINPTHREAD_A" ]; then
     echo "Staged static winpthread from: $WINPTHREAD_A"
 else
     echo "WARN: libwinpthread.a not found via gcc -print-file-name"
+fi
+
+LIBSTDCXX_A="$(g++ -print-file-name=libstdc++.a)"
+if [ -f "$LIBSTDCXX_A" ]; then
+    cp -f "$LIBSTDCXX_A" "$PREFIX/lib/libstdc++.a"
+    echo "Staged static libstdc++ from: $LIBSTDCXX_A"
+else
+    echo "WARN: libstdc++.a not found via g++ -print-file-name"
 fi
 
 clone_repo() {
@@ -232,7 +241,7 @@ FFMPEG_CONFIGURE_ARGS=(
     --extra-cflags="-I$PREFIX_WIN/include -O2 -pipe"
     --extra-cxxflags="-I$PREFIX_WIN/include -O2 -pipe"
     --extra-ldflags="-L$PREFIX_WIN/lib -static-libgcc -static-libstdc++"
-    --extra-libs="-Wl,-Bstatic -lstdc++ -lwinpthread -lgcc -lgcc_eh -Wl,-Bdynamic"
+    --extra-libs="-lwinpthread"
 
     --enable-shared
     --disable-static
